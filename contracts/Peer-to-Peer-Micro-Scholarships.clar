@@ -15,10 +15,15 @@
 (define-constant ERR_ALREADY_COMPLETED (err u411))
 (define-constant ERR_INVALID_STATUS (err u412))
 (define-constant ERR_REFUND_NOT_AVAILABLE (err u413))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u414))
+(define-constant ERR_MILESTONE_ALREADY_PAID (err u415))
+(define-constant ERR_MILESTONE_INVALID_PERCENTAGE (err u416))
+(define-constant ERR_MILESTONE_LIMIT_EXCEEDED (err u417))
 
 (define-data-var next-scholarship-id uint u1)
 (define-data-var next-application-id uint u1)
 (define-data-var platform-fee-rate uint u250)
+(define-data-var next-milestone-id uint u1)
 
 (define-map scholarships 
   uint 
@@ -64,6 +69,24 @@
 
 (define-map user-scholarships principal (list 50 uint))
 (define-map user-applications principal (list 50 uint))
+
+(define-map milestones
+  uint
+  {
+    scholarship-id: uint,
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    percentage: uint,
+    proof-data: (optional (string-ascii 500)),
+    paid: bool,
+    paid-at: (optional uint)
+  }
+)
+
+(define-map scholarship-milestones
+  uint
+  (list 10 uint)
+)
 
 (define-public (create-scholarship 
     (title (string-ascii 100))
@@ -288,4 +311,100 @@
       payout: (- amount fee-amount)
     }
   )
+)
+
+(define-public (create-milestone
+    (scholarship-id uint)
+    (title (string-ascii 100))
+    (description (string-ascii 300))
+    (percentage uint)
+  )
+  (let
+    (
+      (scholarship (unwrap! (map-get? scholarships scholarship-id) ERR_SCHOLARSHIP_NOT_FOUND))
+      (milestone-id (var-get next-milestone-id))
+      (current-milestones (default-to (list) (map-get? scholarship-milestones scholarship-id)))
+    )
+    (asserts! (is-eq tx-sender (get sponsor scholarship)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status scholarship) "awarded") ERR_INVALID_STATUS)
+    (asserts! (and (> percentage u0) (<= percentage u100)) ERR_MILESTONE_INVALID_PERCENTAGE)
+    (asserts! (< (len current-milestones) u10) ERR_MILESTONE_LIMIT_EXCEEDED)
+
+    (map-set milestones milestone-id {
+      scholarship-id: scholarship-id,
+      title: title,
+      description: description,
+      percentage: percentage,
+      proof-data: none,
+      paid: false,
+      paid-at: none
+    })
+
+    (map-set scholarship-milestones scholarship-id
+      (unwrap! (as-max-len? (append current-milestones milestone-id) u10) ERR_MILESTONE_LIMIT_EXCEEDED)
+    )
+
+    (var-set next-milestone-id (+ milestone-id u1))
+    (ok milestone-id)
+  )
+)
+
+(define-public (submit-milestone-proof
+    (milestone-id uint)
+    (proof-data (string-ascii 500))
+  )
+  (let
+    (
+      (milestone (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND))
+      (scholarship-id (get scholarship-id milestone))
+      (scholarship (unwrap! (map-get? scholarships scholarship-id) ERR_SCHOLARSHIP_NOT_FOUND))
+      (recipient (unwrap! (get recipient scholarship) ERR_NOT_AUTHORIZED))
+    )
+    (asserts! (is-eq tx-sender recipient) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get paid milestone)) ERR_MILESTONE_ALREADY_PAID)
+
+    (map-set milestones milestone-id (merge milestone { proof-data: (some proof-data) }))
+    (ok true)
+  )
+)
+
+(define-public (release-milestone-payment (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND))
+      (scholarship-id (get scholarship-id milestone))
+      (scholarship (unwrap! (map-get? scholarships scholarship-id) ERR_SCHOLARSHIP_NOT_FOUND))
+      (recipient (unwrap! (get recipient scholarship) ERR_NOT_AUTHORIZED))
+      (scholarship-amount (get amount scholarship))
+      (milestone-amount (/ (* scholarship-amount (get percentage milestone)) u100))
+      (fee-amount (/ (* milestone-amount (var-get platform-fee-rate)) u10000))
+      (payout-amount (- milestone-amount fee-amount))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get sponsor scholarship)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-some (get proof-data milestone)) ERR_NOT_COMPLETED)
+    (asserts! (not (get paid milestone)) ERR_MILESTONE_ALREADY_PAID)
+
+    (try! (as-contract (stx-transfer? payout-amount tx-sender recipient)))
+    (try! (as-contract (stx-transfer? fee-amount tx-sender CONTRACT_OWNER)))
+
+    (map-set milestones milestone-id (merge milestone {
+      paid: true,
+      paid-at: (some current-block)
+    }))
+
+    (ok payout-amount)
+  )
+)
+
+(define-read-only (get-milestone (milestone-id uint))
+  (map-get? milestones milestone-id)
+)
+
+(define-read-only (get-scholarship-milestones (scholarship-id uint))
+  (default-to (list) (map-get? scholarship-milestones scholarship-id))
+)
+
+(define-read-only (get-next-milestone-id)
+  (var-get next-milestone-id)
 )
